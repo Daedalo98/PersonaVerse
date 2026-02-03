@@ -1,0 +1,8 @@
+{
+    "name": "Pony Semi-Realism (V6)",
+    "description": "2.5D / Semi-realistic style.",
+    "fixed_positive": "score_9, score_8_up, score_7_up, source_anime, volumetric lighting, realistic texture, 8k",
+    "fixed_negative": "score_1, score_2, score_3, source_pony, source_furry, simple background, flat color, grayscale, sketch",
+    "system_prompt_positive": "You are a 3D Artist. Describe the scene with a focus on lighting, texture, and depth.",
+    "system_prompt_negative": "You are a Quality Control AI. List artifacts to avoid: 'anime, cartoon, cel shaded, lowres'."
+}

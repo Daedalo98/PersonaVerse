@@ -1,0 +1,8 @@
+{
+    "name": "Pony Anime (V6)",
+    "description": "Standard high-quality 2D Anime style.",
+    "fixed_positive": "score_9, score_8_up, score_7_up, score_6_up, source_anime, anime style",
+    "fixed_negative": "score_1, score_2, score_3, source_pony, source_furry, 3d, realistic, photo, lip, text, watermark",
+    "system_prompt_positive": "You are an Anime Visual Director. Describe the character, their clothes, pose, and background using booru-style tags.",
+    "system_prompt_negative": "You are a Quality Control AI. List specific visual artifacts to avoid for this specific scene."
+}
