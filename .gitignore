@@ -33,6 +33,7 @@ ENV/
 generated_gallery/
 # But keep the folder structure (optional)
 # !generated_gallery/.gitkeep
+personas/
 
 # VS Code
 .vscode/
