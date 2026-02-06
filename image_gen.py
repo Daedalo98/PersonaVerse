@@ -1,19 +1,21 @@
 """
-IMAGE GENERATION MODULE (FINAL)
--------------------------------
+IMAGE GENERATION MODULE (Ngrok/Colab Optimized)
+-----------------------------------------------
 Handles:
-1. Dual-Pass Prompt Extraction (Positive + Negative) with Token Control.
-2. SD WebUI Interaction (Txt2Img, Img2Img, LoRA Fetching).
-3. Image Encoding/Decoding.
+1. Robust Connection to Google Colab via Ngrok.
+2. heavy Compression of Img2Img uploads to prevent Tunnel Crash.
+3. API Interaction (Txt2Img, Img2Img).
 """
 
-import ollama
 import requests
 import base64
 import os
+import io
+import time
+import json  
+import ollama
 from datetime import datetime
 from PIL import Image
-import io
 
 GALLERY_DIR = "generated_gallery"
 os.makedirs(GALLERY_DIR, exist_ok=True)
@@ -51,150 +53,218 @@ def generate_component(context_text, system_instruction, model_name, temperature
             
     return ""
 
-def extract_visual_prompts_dual_pass(
-    chat_history, 
-    visual_desc_base, 
-    prompter_persona_data, 
-    model_name="llama3", 
-    temperature=0.4
-):
+def enforce_pony_standards(tag_list):
     """
-    Combines FIXED tags + LLM GENERATED tags.
-    Respects 'max_words' constraint.
+    Filters a list of tags against PonyV6 best practices.
+    """
+    banned_words = {
+        "best quality", "masterpiece", "highres", "absurdres", "hq", "4k", "8k", # Standard SDXL fluff (useless in Pony)
+        "anime style", "digital art", "illustration", "painting", "drawing", # Pony is already anime
+        "intricate details", "highly detailed", "ultra detailed", 
+        "character", "concept art", "generated", "ai"
+    }
+    
+    clean = []
+    seen = set()
+    
+    for tag in tag_list:
+        t = tag.strip()
+        t_lower = t.lower()
+        
+        # 1. Remove empty or single-letter tags
+        if len(t) < 2: continue
+        
+        # 2. Remove Pony-negative filler
+        if t_lower in banned_words: continue
+        
+        # 3. Remove "Chatty" tags (Sentences)
+        if len(t.split()) > 4: continue 
+        
+        # 4. Dedup
+        if t_lower not in seen:
+            seen.add(t_lower)
+            clean.append(t)
+            
+    return clean
+
+def extract_visual_prompts_dual_pass(chat_history, visual_desc_base, prompter_persona_data, model_name, temperature=0.7, max_tags=40):
+    """
+    MASTER PROMPTER FOR PONY V6
+    ---------------------------
+    Assembles a prompt that respects the 77-token CLIP limit by prioritizing:
+    1. Quality Tags (Fixed)
+    2. Character Tags (Base)
+    3. Scene Tags (LLM Generated)
     """
     
-    conversation_text = "\n".join([f"{msg['role']}: {msg['content']}" for msg in chat_history])
-    max_words = prompter_persona_data.get("max_words", 50)
+    # --- 1. DEFINE PONY V6 BOILERPLATE ---
+    # These are mathematically required for Pony V6 to look good.
+    # We do NOT let the LLM generate these. We hardcode them.
+    quality_stack = ["score_9", "score_8_up", "score_7_up", "score_6_up", "score_5_up", "score_4_up"]
+    rating_tag = ["rating_explicit"] # or "rating_safe" depending on your preference
     
-    # 1. Positive Pass (With Length Constraint)
-    print(f"DEBUG: Requesting max {max_words} words from LLM...")
+    # Estimate current token usage (1 tag ~= 3 tokens roughly in worst case)
+    # 6 quality tags + 1 rating = ~7 tags used.
+    remaining_budget = max_tags - len(quality_stack) - len(rating_tag)
+
+    # --- 2. PROCESS CHARACTER BASE ---
+    # Clean the user's visual description
+    base_tags = enforce_pony_standards(visual_desc_base.split(","))
     
-    llm_pos = generate_component(
-        context_text=f"Analyze conversation and describe scene:\n{conversation_text}",
-        system_instruction=(
-            f"{prompter_persona_data.get('system_prompt_positive', '')}\n"
-            f"BASE VISUALS: {visual_desc_base}\n"
-            "CRITICAL CONSTRAINT: \n"
-            f"- You have a budget of {max_words} words MAX.\n"
-            "- Prioritize the most important visual elements.\n"
-            "- Discard minor details to fit the limit.\n"
-            "OUTPUT: Comma-separated visual tags only."
-        ),
+    # Reserve 60% of remaining budget for the character (Appearance is key)
+    char_budget = int(remaining_budget * 0.6)
+    final_char_tags = base_tags[:char_budget]
+    
+    remaining_budget -= len(final_char_tags)
+
+    # --- 3. GENERATE SCENE (LLM) ---
+    # We only ask the LLM for what's LEFT: Pose, Action, Location.
+    
+    recent_history = chat_history[-3:]
+    conversation_text = "\n".join([f"[{msg['role'].upper()}]: {msg['content']}" for msg in recent_history])
+    
+    # Strict System Prompt
+    system_instruction = (
+        f"TASK: Describe the current SCENE (Action, Location, Lighting) using Danbooru tags.\n"
+        f"INPUT: Chat history + Character Base: '{visual_desc_base}'\n"
+        f"CONSTRAINT: You have a budget of {remaining_budget} tags.\n"
+        f"RULES:\n"
+        f"1. OUTPUT FORMAT: tag1, tag2, tag3\n"
+        f"2. FOCUS: Pose (sitting, standing), Emotion (blush, smile), Environment (bedroom, night).\n"
+        f"3. DO NOT repeat character traits (hair color, eye color) unless they changed.\n"
+        f"4. NO SENTENCES. NO 'The character is...'.\n"
+        f"5. NO META TAGS (best quality, highres) - these are handled automatically."
+    )
+
+    print(f"--- Director Generating (Budget: {remaining_budget} tags) ---")
+    scene_raw = generate_component(
+        context_text=conversation_text,
+        system_instruction=system_instruction,
         model_name=model_name,
         temperature=temperature
     )
     
-    # 2. Negative Pass
-    llm_neg = generate_component(
-        context_text=f"List visual flaws to avoid:\n{conversation_text}",
-        system_instruction=(
-            f"{prompter_persona_data.get('system_prompt_negative', '')}\n"
-            "OUTPUT: Comma-separated negative tags only."
-        ),
-        model_name=model_name,
-        temperature=0.2
-    )
-    
-    # 3. Combine & Safety Truncate
-    fixed_pos = prompter_persona_data.get("fixed_positive", "")
-    fixed_neg = prompter_persona_data.get("fixed_negative", "")
-    
-    # Merge
-    final_pos = f"{fixed_pos}, {llm_pos}".strip(", ")
-    final_neg = f"{fixed_neg}, {llm_neg}".strip(", ")
-    
-    # Safety Scissors (Prevent CLIP errors)
-    # If user selected strict token limit, hard truncate characters
-    if max_words <= 50:
-        if len(final_pos) > 450:
-            final_pos = final_pos[:450]
-            # Try to cut cleanly at last comma
-            if "," in final_pos:
-                final_pos = final_pos.rsplit(",", 1)[0]
-    
-    return {"positive": final_pos, "negative": final_neg}
+    # Clean LLM Output
+    scene_tags = enforce_pony_standards(scene_raw.split(","))
+    final_scene_tags = scene_tags[:remaining_budget]
 
-# --- 2. UTILITIES ---
+    # --- 4. ASSEMBLE POSITIVE PROMPT ---
+    # Order: Quality -> Rating -> Character -> Scene
+    master_prompt_list = quality_stack + rating_tag + final_char_tags + final_scene_tags
+    final_positive = ", ".join(master_prompt_list)
 
-def fetch_available_loras(api_url):
+    # --- 5. ASSEMBLE NEGATIVE PROMPT ---
+    # Pony V6 Negatives are simple. Don't overthink them.
+    standard_negatives = [
+        "score_4", "score_3", "score_2", "score_1",
+        "source_pony", "source_furry", # unless you want furry
+        "text", "watermark", "signature", "artist name",
+        "bad anatomy", "bad hands", "error", "missing fingers",
+        "extra digit", "fewer digits", "cropped", "jpeg artifacts"
+    ]
+    
+    # Optional: Ask LLM for specific negatives if needed, otherwise stick to standard
+    final_negative = ", ".join(standard_negatives)
+
+    print(f"Final Prompt ({len(master_prompt_list)} tags): {final_positive}")
+    
+    return {"positive": final_positive, "negative": final_negative}
+
+# --- 2. IMAGE OPTIMIZATION (CRITICAL FOR NGROK) ---
+
+def encode_file_to_base64_compressed(file_path):
     """
-    Queries SD WebUI for installed LoRAs.
+    Compresses image to JPEG < 100KB to survive Ngrok Free Tier upload.
     """
-    if not api_url: return []
-
     try:
-        # Clean URL
-        base_url = api_url.split("/sdapi/")[0]
-        target_url = f"{base_url}/sdapi/v1/loras"
-        
-        response = requests.get(target_url, timeout=10)
-        
-        if response.status_code == 200:
-            data = response.json()
-            names = [item.get("name", "Unknown") for item in data]
-            return sorted(names)
-        else:
-            print(f"LoRA Fetch Failed: {response.status_code}")
-            return []
+        with Image.open(file_path) as img:
+            # 1. Convert to RGB (Strip Alpha channel which breaks JPEG)
+            if img.mode in ('RGBA', 'P'):
+                img = img.convert('RGB')
+                
+            # 2. Aggressive Resize (Max 1024px)
+            img.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
             
+            # 3. Save to Memory as JPEG with compression
+            buffer = io.BytesIO()
+            # Quality 85 is a sweet spot: looks good, very small file size
+            img.save(buffer, format="JPEG", quality=85)
+            buffer.seek(0)
+            
+            # 4. Encode
+            return base64.b64encode(buffer.read()).decode('utf-8')
     except Exception as e:
-        print(f"Connection Error: {e}")
-        return []
+        print(f"Compression Error: {e}")
+        return ""
 
-def encode_file_to_base64(file_path):
-    """Reads a local file and converts to base64 string."""
-    with open(file_path, "rb") as image_file:
-        return base64.b64encode(image_file.read()).decode('utf-8')
-
-# --- 3. GENERATION ---
-
+# --- 3. ROBUST GENERATION (POLLING SYSTEM) ---
 def generate_image_blocking(api_url, payload, reference_image_path=None, denoising_strength=0.75):
     """
-    Foreground generation. Automatically switches between txt2img and img2img.
-    Returns: (success_bool, result_string)
+    Submits a job, then polls for the result. immune to timeouts.
     """
     try:
-        base_url = api_url.split("/sdapi/")[0]
+        # A. URL & Setup
+        base_url = api_url.split("/sdapi/")[0].strip().rstrip("/")
+        if base_url.startswith("http://"): base_url = base_url.replace("http://", "https://")
         
-        # DECISION LOGIC: Img2Img vs Txt2Img
+        # B. Prepare Mode
         if reference_image_path and os.path.exists(reference_image_path):
-            print(f"--- Mode: Img2Img (Strength: {denoising_strength}) ---")
-            endpoint = "/sdapi/v1/img2img"
-            
-            # Inject Img2Img specific parameters
-            payload["init_images"] = [encode_file_to_base64(reference_image_path)]
-            payload["denoising_strength"] = denoising_strength 
-            
-            # Clean up Txt2Img specific keys that might conflict
-            payload.pop("width", None)
-            payload.pop("height", None)
-            
+            mode = "img2img"
+            payload["init_images"] = [encode_file_to_base64_compressed(reference_image_path)]
+            payload["denoising_strength"] = denoising_strength
+            for k in ["width", "height"]: payload.pop(k, None)
         else:
-            print("--- Mode: Txt2Img (Creative) ---")
-            endpoint = "/sdapi/v1/txt2img"
+            mode = "txt2img"
 
-        target_url = base_url + endpoint
-        print(f"Sending request to {target_url}...")
+        # C. STEP 1: SUBMIT JOB
+        print(f"🎫 Submitting Job to {base_url}/queue/{mode}...")
+        resp = requests.post(f"{base_url}/queue/{mode}", json=payload, timeout=30)
         
-        # Send Request
-        response = requests.post(target_url, json=payload, timeout=180)
-        
-        if response.status_code == 200:
-            r_json = response.json()
-            if 'images' in r_json:
-                img_data = r_json['images'][0]
-                image = base64.b64decode(img_data)
-                
-                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                filename = f"{GALLERY_DIR}/img_{timestamp}.png"
-                
-                with open(filename, "wb") as f:
-                    f.write(image)
-                return True, filename
-            else:
-                return False, "No image data received from SD"
-        else:
-            return False, f"API Error: {response.status_code} - {response.text}"
+        if resp.status_code != 200:
+            return False, f"Submission Failed: {resp.text}"
             
+        job_id = resp.json().get("job_id")
+        print(f"✅ Job Accepted: {job_id}. Polling...")
+
+        # D. STEP 2: POLL UNTIL DONE
+        start_time = time.time()
+        timeout_limit = 300 # Wait up to 5 minutes
+        
+        while (time.time() - start_time) < timeout_limit:
+            time.sleep(3) # Wait 3 seconds between checks
+            
+            try:
+                status_resp = requests.get(f"{base_url}/status/{job_id}", timeout=10)
+                if status_resp.status_code != 200: continue
+                
+                status_data = status_resp.json()
+                status = status_data.get("status")
+                
+                if status == "done":
+                    # E. SUCCESS: SAVE IMAGE
+                    img_str = status_data.get("image")
+                    img_bytes = base64.b64decode(img_str)
+                    
+                    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                    filename = f"img_{timestamp}.jpg"
+                    file_path = os.path.join(GALLERY_DIR, filename)
+                    
+                    with open(file_path, "wb") as f:
+                        f.write(img_bytes)
+                    
+                    return True, file_path
+                    
+                elif status == "failed":
+                    return False, f"Server Error: {status_data.get('error')}"
+                
+                # If "processing", loop continues...
+                
+            except Exception as e:
+                print(f"Polling warning: {e}")
+                # Don't break loop on temporary polling error
+                continue
+                
+        return False, "Timed out waiting for job completion."
+
     except Exception as e:
-        return False, str(e)
+        return False, f"Client Error: {str(e)}"
